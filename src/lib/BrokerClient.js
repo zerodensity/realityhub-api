@@ -20,6 +20,7 @@ const BrokerError = require('./BrokerError.js');
 const RawRequest = require('./RawRequest.js');
 const consoleLogger = require('./consoleLogger.js');
 const onceMultiple = require('./onceMultiple.js');
+const BinaryTransport = require('./BinaryTransport.js');
 
 let ws;
 
@@ -112,6 +113,12 @@ module.exports = class BrokerClient extends BrokerBase {
 
     this.webSocketURL = params.webSocketURL;
     this.connected = false;
+    if (!this.isDuplicate) {
+      this.binaryReceiver = new BinaryTransport.BinaryEventReceiver({
+        deliver: (message, payload) => this.handleParsedMessage(message, payload),
+        isSubscribed: eventName => this.hasEventSubscribers(eventName),
+      });
+    }
 
     if (this.isDuplicate) {
       this.connected = this.isConnected();
@@ -176,6 +183,7 @@ module.exports = class BrokerClient extends BrokerBase {
       this.socket = new ws(webSocketURL);
     }
     
+    this.socket.binaryType = 'arraybuffer';
     this.addSocketListeners();
   }
 
@@ -268,7 +276,13 @@ module.exports = class BrokerClient extends BrokerBase {
    */
   async handleMessage(rawMessage) {
     try {
-      await this.handleParsedMessage(JSON.parse(rawMessage));
+      if (typeof rawMessage === 'string') {
+        const message = JSON.parse(rawMessage);
+        await this.handleParsedMessage(message);
+      } else {
+        const { header, payload } = BinaryTransport.parseBinaryFrame(rawMessage);
+        this.binaryReceiver.receive(header, payload);
+      }
     } catch (ex) {
       console.trace(ex);
     }
@@ -280,7 +294,7 @@ module.exports = class BrokerClient extends BrokerBase {
    * @async
    * @private
    */
-  async handleParsedMessage(message) {
+  async handleParsedMessage(message, binaryPayload) {
     try {
       const socket = this.isDuplicate ? this.parent.getSocket() : this.socket;
 
@@ -305,7 +319,8 @@ module.exports = class BrokerClient extends BrokerBase {
           // Run previously registered event handlers
           for (const [subscribedEvent, entries] of this.events.entries()) {
             if (subscribedEvent === message.eventName && entries.length) {
-              const data = cloneMessageValue(message.data);
+              // Binary event payloads are read-only byte views shared by subscribers.
+              const data = binaryPayload === undefined ? cloneMessageValue(message.data) : [binaryPayload];
               for (const entry of entries) {
                 try {
                   entry.eventHandler(...data);
@@ -323,7 +338,7 @@ module.exports = class BrokerClient extends BrokerBase {
           // Send the event to other duplicates (if we are parent)
           if (!this.isDuplicate) {
             for (const duplicate of this.duplicates) {
-              duplicate.handleParsedMessage(message);
+              duplicate.handleParsedMessage(message, binaryPayload);
             }
           }
 
@@ -468,6 +483,29 @@ module.exports = class BrokerClient extends BrokerBase {
 
       console.trace(ex);
     }
+  }
+
+  hasEventSubscribers(eventName) {
+    if (this.events.get(eventName)?.length) return true;
+    for (const client of this.duplicates) {
+      if (client.events.get(eventName)?.length) return true;
+    }
+    return false;
+  }
+
+  /** Emit one read-only byte payload; other events and RPCs keep their JSON encoding. */
+  async emitBinaryEvent(eventName, payload, options = {}) {
+    if (typeof eventName !== 'string' || !eventName) throw new TypeError('eventName is required.');
+    const socket = this.isDuplicate ? this.parent.getSocket() : this.socket;
+    if (socket?.readyState !== ws.OPEN) {
+      await onceMultiple(this, ['connect'], this.messageTimeout);
+    }
+    const connectedSocket = this.isDuplicate ? this.parent.getSocket() : this.socket;
+    return BinaryTransport.sendBinaryEvent(connectedSocket, {
+      type: 'event', id: uuid(), moduleName: this.moduleName,
+      eventName: `${this.moduleName}.${eventName}`, time: Date.now(),
+      excludedClients: options.excludedClients || [], clientIds: options.clientIds, metadata: options.metadata,
+    }, payload);
   }
 
   /**

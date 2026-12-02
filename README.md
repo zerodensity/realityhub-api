@@ -241,6 +241,29 @@ brokerClient.api.exampleCompany.exampleModule.on('randomnumber', (randomNumber) 
 });  
 ```
 
+### Binary events
+
+`emitBinaryEvent()` sends a single byte payload through a broker that supports binary event relaying.
+Pass an event name relative to the publishing client's module. Subscribers use the existing API event interface.
+
+```js
+await publisher.emitBinaryEvent('snapshot', new Uint8Array([0, 128, 255]), {
+  metadata: { eventType: 'ClientConnected' },
+});
+
+await subscriber.api.exampleCompany.exampleModule.on('snapshot', bytes => {
+  console.log(bytes.byteLength);
+});
+```
+
+Payloads may be `ArrayBuffer` objects or byte views, including Node `Buffer` and `Uint8Array`.
+Handlers receive a `Uint8Array`. Binary bytes are shared by handlers and logical client duplicates;
+consumers must treat them as read-only and copy them before modifying them. JSON containers retain
+separate ownership for each logical client.
+
+Options include `metadata`, `excludedClients` (socket client IDs to exclude), and `clientIds`
+(socket client IDs to target). Targeting is enforced by the broker relay; it does not replace event subscriptions.
+
 ### Questions and Feedback
 
 We have a growing community. You can join to [RealityHub User Group on Facebook](https://www.facebook.com/groups/realityengine).
