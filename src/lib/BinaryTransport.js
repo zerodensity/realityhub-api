@@ -190,6 +190,8 @@ class BinaryEventReceiver {
     transfer.ready = true;
     transfer.cancelled = true;
     transfer.payload = null;
+    this.bufferedBytes -= transfer.bytes;
+    transfer.bytes = 0;
     this.flush();
   }
 
@@ -201,6 +203,8 @@ class BinaryEventReceiver {
         event.ready = true;
         event.cancelled = true;
         event.payload = null;
+        this.bufferedBytes -= event.bytes;
+        event.bytes = 0;
       }
     }
     this.flush();
