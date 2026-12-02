@@ -170,7 +170,7 @@ class BinaryEventReceiver {
       }
       if (transfer.payload !== payload) transfer.payload.set(payload, header.offset);
       transfer.offset += payload.length;
-      const now = performance.now();
+      const now = typeof performance === 'undefined' ? Date.now() : performance.now();
       if (transfer.lastProgressAt === undefined || transfer.offset === header.totalBytes
         || now - transfer.lastProgressAt >= PROGRESS_INTERVAL_MS) {
         transfer.lastProgressAt = now;
