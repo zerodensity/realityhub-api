@@ -65,6 +65,133 @@ function validateEvent(header, payload, maxEventBytes = MAX_EVENT_BYTES) {
   }
 }
 
+const TRANSFER_TIMEOUT_MS = 60000;
+
+async function sendBinaryEvent(socket, header, value) {
+  const bytes = asBytes(value);
+  validateEvent({ ...header, offset: 0, totalBytes: bytes.length }, bytes.subarray(0, CHUNK_BYTES));
+  let offset = 0;
+  do {
+    const chunk = bytes.subarray(offset, offset + CHUNK_BYTES);
+    socket.send(encodeBinaryFrame({ ...header, offset, totalBytes: bytes.length }, chunk));
+    offset += chunk.length;
+  } while (offset < bytes.length);
+}
+
+class BinaryEventReceiver {
+  constructor({ deliver, isSubscribed = () => true, onError = () => {},
+    maxEventBytes = MAX_EVENT_BYTES, timeoutMs = TRANSFER_TIMEOUT_MS }) {
+    this.deliver = deliver;
+    this.isSubscribed = isSubscribed;
+    this.onError = onError;
+    this.maxEventBytes = maxEventBytes;
+    this.timeoutMs = timeoutMs;
+    this.transfers = new Map();
+    this.events = [];
+    this.bufferedBytes = 0;
+    this.flushing = false;
+  }
+
+  enqueueEvent(message) {
+    if (!this.events.length) return this.deliver(message);
+    this.events.push({ message, ready: true, bytes: 0 });
+    return this.flush();
+  }
+
+  receive(header, payload) {
+    try {
+      validateEvent(header, payload, this.maxEventBytes);
+      if (!this.isSubscribed(header.eventName)) {
+        this.cancel(header.id);
+        return;
+      }
+      let transfer = this.transfers.get(header.id);
+      if (!transfer) {
+        if (header.offset !== 0) return; // Unsubscribed or expired transfer.
+        if (this.bufferedBytes + header.totalBytes > this.maxEventBytes) {
+          throw new Error('The binary event assembly budget was exceeded.');
+        }
+        transfer = { header, offset: 0, ready: false, bytes: header.totalBytes,
+          payload: payload.length === header.totalBytes ? payload : new Uint8Array(header.totalBytes) };
+        this.bufferedBytes += transfer.bytes;
+        this.transfers.set(header.id, transfer);
+        this.events.push(transfer);
+      }
+      if (transfer.offset !== header.offset || transfer.header.totalBytes !== header.totalBytes
+        || transfer.header.eventName !== header.eventName || transfer.header.moduleName !== header.moduleName) {
+        throw new Error('Binary event chunks arrived out of order or changed metadata.');
+      }
+      if (transfer.payload !== payload) transfer.payload.set(payload, header.offset);
+      transfer.offset += payload.length;
+      clearTimeout(transfer.timer);
+      if (transfer.offset === header.totalBytes) {
+        transfer.ready = true;
+        this.transfers.delete(header.id);
+        this.flush();
+      } else {
+        transfer.timer = setTimeout(() => {
+          this.cancel(header.id);
+          this.onError(header, new Error('The binary event transfer timed out.'));
+        }, this.timeoutMs);
+        transfer.timer.unref?.();
+      }
+    } catch (error) {
+      this.cancel(header.id);
+      this.onError(header, error);
+    }
+  }
+
+  cancel(id) {
+    const transfer = this.transfers.get(id);
+    if (!transfer) return;
+    clearTimeout(transfer.timer);
+    this.transfers.delete(id);
+    transfer.ready = true;
+    transfer.cancelled = true;
+    transfer.payload = null;
+    this.flush();
+  }
+
+  cancelUnsubscribed() {
+    for (const event of this.events) {
+      if (event.header && !this.isSubscribed(event.header.eventName)) {
+        clearTimeout(event.timer);
+        this.transfers.delete(event.header.id);
+        event.ready = true;
+        event.cancelled = true;
+        event.payload = null;
+      }
+    }
+    this.flush();
+  }
+
+  flush() {
+    if (this.flushing) return undefined;
+    this.flushing = true;
+    let result;
+    try {
+      while (this.events[0]?.ready) {
+        const event = this.events.shift();
+        this.bufferedBytes -= event.bytes;
+        if (!event.cancelled) {
+          result = this.deliver(event.message || event.header, event.payload);
+        }
+      }
+    } finally {
+      this.flushing = false;
+    }
+    return result;
+  }
+
+  clear() {
+    for (const transfer of this.transfers.values()) clearTimeout(transfer.timer);
+    this.transfers.clear();
+    this.events = [];
+    this.bufferedBytes = 0;
+  }
+}
+
 module.exports = {
   CHUNK_BYTES, MAX_EVENT_BYTES, asBytes, isBinaryFrame, encodeBinaryFrame, parseBinaryFrame, validateEvent,
+  sendBinaryEvent, BinaryEventReceiver,
 };
