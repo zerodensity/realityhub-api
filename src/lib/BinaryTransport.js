@@ -67,15 +67,34 @@ function validateEvent(header, payload, maxEventBytes = MAX_EVENT_BYTES) {
 
 const TRANSFER_TIMEOUT_MS = 60000;
 
-async function sendBinaryEvent(socket, header, value) {
+// All logical clients sharing a socket use the same write order. An RPC's
+// response wait belongs outside this queue, so callbacks can issue more RPCs.
+function enqueueSocketWrite(socket, write) {
+  const previous = socketWrites.get(socket);
+  const run = () => {
+    if (socket.readyState !== 1) throw new Error('The broker socket is closed.');
+    return write();
+  };
+  const result = previous ? previous.then(run) : Promise.resolve().then(run);
+  const tail = result.catch(() => {});
+  socketWrites.set(socket, tail);
+  tail.then(() => {
+    if (socketWrites.get(socket) === tail) socketWrites.delete(socket);
+  });
+  return result;
+}
+
+function sendBinaryEvent(socket, header, value) {
   const bytes = asBytes(value);
   validateEvent({ ...header, offset: 0, totalBytes: bytes.length }, bytes.subarray(0, CHUNK_BYTES));
-  let offset = 0;
-  do {
-    const chunk = bytes.subarray(offset, offset + CHUNK_BYTES);
-    socket.send(encodeBinaryFrame({ ...header, offset, totalBytes: bytes.length }, chunk));
-    offset += chunk.length;
-  } while (offset < bytes.length);
+  return enqueueSocketWrite(socket, async () => {
+    let offset = 0;
+    do {
+      const chunk = bytes.subarray(offset, offset + CHUNK_BYTES);
+      socket.send(encodeBinaryFrame({ ...header, offset, totalBytes: bytes.length }, chunk));
+      offset += chunk.length;
+    } while (offset < bytes.length);
+  });
 }
 
 class BinaryEventReceiver {
@@ -193,5 +212,5 @@ class BinaryEventReceiver {
 
 module.exports = {
   CHUNK_BYTES, MAX_EVENT_BYTES, asBytes, isBinaryFrame, encodeBinaryFrame, parseBinaryFrame, validateEvent,
-  sendBinaryEvent, BinaryEventReceiver,
+  enqueueSocketWrite, sendBinaryEvent, BinaryEventReceiver,
 };

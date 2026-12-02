@@ -18,6 +18,9 @@ const { v4: uuid } = require('uuid');
 const EventEmitter = require('events');
 const BrokerError = require('./BrokerError.js');
 const onceMultiple = require('./onceMultiple.js');
+const { enqueueSocketWrite } = require('./BinaryTransport.js');
+
+const RESPONSELESS_TYPES = new Set(['event', 'response']);
 
 const DEFAULT_MAX_WS_PACKET_SIZE = 50 /*MB*/ * 1024 * 1024;
 
@@ -428,14 +431,19 @@ module.exports = class BrokerBase extends EventEmitter {
       this.logger.trace(new Error('MAX_WS_PACKET_SIZE'));
     }
 
-    socket.send(packet);
+    const write = () => {
+      const response = RESPONSELESS_TYPES.has(message.type) ? null
+        : onceMultiple(this, [`response::${message.id}`], this.overridenTimeout || message.timeout || this.messageTimeout)
+          .then(value => ({ value }), error => ({ error }));
+      socket.send(packet);
+      return { response };
+    };
+    // Keep events ordered while RPC requests and responses can pass between chunks.
+    const { response } = message.type === 'event' ? await enqueueSocketWrite(socket, write) : write();
 
-    if (!['event', 'response'].includes(message.type)) {
-      let responseMessage;
-
-      try {
-        responseMessage = await onceMultiple(this, [`response::${message.id}`], this.overridenTimeout || message.timeout || this.messageTimeout);
-      } catch (ex) {
+    if (response) {
+      const { value: responseMessage, error } = await response;
+      if (error) {
         const logger = this.logger || console;
         logger.debug(`${this.moduleName} failed to send message ${message.type} to ${message.targetModuleName || ''}`);
         return;

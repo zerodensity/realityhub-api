@@ -278,7 +278,8 @@ module.exports = class BrokerClient extends BrokerBase {
     try {
       if (typeof rawMessage === 'string') {
         const message = JSON.parse(rawMessage);
-        await this.handleParsedMessage(message);
+        if (message.type === 'event') await this.binaryReceiver.enqueueEvent(message);
+        else await this.handleParsedMessage(message);
       } else {
         const { header, payload } = BinaryTransport.parseBinaryFrame(rawMessage);
         this.binaryReceiver.receive(header, payload);
