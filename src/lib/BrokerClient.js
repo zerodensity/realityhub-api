@@ -117,6 +117,28 @@ module.exports = class BrokerClient extends BrokerBase {
       this.binaryReceiver = new BinaryTransport.BinaryEventReceiver({
         deliver: (message, payload) => this.handleParsedMessage(message, payload),
         isSubscribed: eventName => this.hasEventSubscribers(eventName),
+        onProgress: (header, receivedBytes) => {
+          for (const client of [this, ...this.duplicates]) {
+            if (client.events.get(header.eventName)?.length && client.listenerCount('binaryeventprogress')) {
+              try {
+                client.emit('binaryeventprogress', {
+                  eventName: header.eventName, transferId: header.id, metadata: cloneMessageValue(header.metadata),
+                  receivedBytes, totalBytes: header.totalBytes,
+                });
+              } catch (error) {
+                this.logger.warn(error.message);
+              }
+            }
+          }
+        },
+        onError: (header, error) => {
+          this.logger.warn(error.message);
+          for (const client of [this, ...this.duplicates]) {
+            if (client.events.get(header.eventName)?.length) {
+              client.emit('binaryeventerror', { eventName: header.eventName, error });
+            }
+          }
+        },
       });
     }
 

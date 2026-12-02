@@ -3,6 +3,7 @@ const PREFIX_BYTES = MAGIC.length + 4;
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_EVENT_BYTES = 1024 * 1024 * 1024;
 const TRANSFER_TIMEOUT_MS = 60000;
+const PROGRESS_INTERVAL_MS = 100;
 const MAX_BUFFERED_BYTES = 2 * CHUNK_BYTES;
 const encoder = typeof TextEncoder === 'undefined'
   ? { encode: value => Buffer.from(value, 'utf8') } : new TextEncoder();
@@ -112,11 +113,12 @@ function sendBinaryEvent(socket, header, value, drain) {
 }
 
 class BinaryEventReceiver {
-  constructor({ deliver, isSubscribed = () => true, onError = () => {},
+  constructor({ deliver, isSubscribed = () => true, onError = () => {}, onProgress = () => {},
     maxEventBytes = MAX_EVENT_BYTES, timeoutMs = TRANSFER_TIMEOUT_MS }) {
     this.deliver = deliver;
     this.isSubscribed = isSubscribed;
     this.onError = onError;
+    this.onProgress = onProgress;
     this.maxEventBytes = maxEventBytes;
     this.timeoutMs = timeoutMs;
     this.transfers = new Map();
@@ -156,6 +158,12 @@ class BinaryEventReceiver {
       }
       if (transfer.payload !== payload) transfer.payload.set(payload, header.offset);
       transfer.offset += payload.length;
+      const now = performance.now();
+      if (transfer.lastProgressAt === undefined || transfer.offset === header.totalBytes
+        || now - transfer.lastProgressAt >= PROGRESS_INTERVAL_MS) {
+        transfer.lastProgressAt = now;
+        this.onProgress(transfer.header, transfer.offset);
+      }
       clearTimeout(transfer.timer);
       if (transfer.offset === header.totalBytes) {
         transfer.ready = true;

@@ -247,12 +247,13 @@ brokerClient.api.exampleCompany.exampleModule.on('randomnumber', (randomNumber) 
 Pass an event name relative to the publishing client's module. Subscribers use the existing API event interface.
 
 ```js
-await publisher.emitBinaryEvent('snapshot', new Uint8Array([0, 128, 255]), {
-  metadata: { eventType: 'ClientConnected' },
+await subscriber.subscribeToAPIEvent('exampleCompany.exampleModule.snapshot', bytes => {
+  console.log(bytes.byteLength);
 });
 
-await subscriber.api.exampleCompany.exampleModule.on('snapshot', bytes => {
-  console.log(bytes.byteLength);
+// The publisher's moduleName is 'exampleCompany.exampleModule'.
+await publisher.emitBinaryEvent('snapshot', new Uint8Array([0, 128, 255]), {
+  metadata: { eventType: 'ClientConnected' },
 });
 ```
 
@@ -272,6 +273,23 @@ Binary and JSON events preserve their order on a socket. RPC requests, responses
 traffic can continue while an event is transferring. Publishers wait for the broker's
 `binaryeventdrain` acknowledgment after each chunk and pause when socket buffering exceeds 8 MiB.
 A relay must support that control message; an older broker cannot acknowledge these transfers.
+
+Clients can observe binary transfers with `binaryeventprogress` and `binaryeventerror`:
+
+```js
+subscriber.on('binaryeventprogress', ({ eventName, transferId, metadata, receivedBytes, totalBytes }) => {
+  console.log(eventName, receivedBytes, totalBytes);
+});
+subscriber.on('binaryeventerror', ({ eventName, error }) => {
+  console.error(eventName, error.message);
+});
+```
+
+Progress is emitted for the first chunk, at most once per 100 ms for intermediate chunks, and for
+the final chunk before the payload is delivered. Only logical clients subscribed to the event receive
+these notifications. Progress metadata is isolated between logical clients. Unsubscription and socket
+closure release pending assemblies. Receive/assembly failures produce `binaryeventerror`; send/relay
+failures reject the promise returned by `emitBinaryEvent()`.
 
 ### Questions and Feedback
 
