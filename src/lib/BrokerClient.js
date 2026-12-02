@@ -494,6 +494,13 @@ module.exports = class BrokerClient extends BrokerBase {
     return false;
   }
 
+  unsubscribeFromAPIEvent(eventName, eventHandler, sendMessage = true) {
+    const result = super.unsubscribeFromAPIEvent(eventName, eventHandler, sendMessage);
+    const receiver = this.isDuplicate ? this.parent.binaryReceiver : this.binaryReceiver;
+    receiver?.cancelUnsubscribed();
+    return result;
+  }
+
   /** Emit one read-only byte payload; other events and RPCs keep their JSON encoding. */
   async emitBinaryEvent(eventName, payload, options = {}) {
     if (typeof eventName !== 'string' || !eventName) throw new TypeError('eventName is required.');
@@ -575,6 +582,7 @@ module.exports = class BrokerClient extends BrokerBase {
   }
 
   removeSocketListeners() {
+    this.binaryReceiver?.clear();
     if (!this.socket) return;
 
     this.socket.removeEventListener('open', this.onOpen);
@@ -656,6 +664,7 @@ module.exports = class BrokerClient extends BrokerBase {
    * @private
    */
   onClose(e) {
+    this.binaryReceiver?.clear();
     if (this.connected) {
       this.connected = false;
       this.emit('disconnect', e);
