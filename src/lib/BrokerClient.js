@@ -22,6 +22,8 @@ const consoleLogger = require('./consoleLogger.js');
 const onceMultiple = require('./onceMultiple.js');
 const BinaryTransport = require('./BinaryTransport.js');
 
+const SOCKET_DETACHED = Symbol('socketDetached');
+
 let ws;
 
 const runningInBrowser = typeof window !== 'undefined';
@@ -537,7 +539,7 @@ module.exports = class BrokerClient extends BrokerBase {
       excludedClients: options.excludedClients || [], clientIds: options.clientIds, metadata: options.metadata,
     }, payload, async () => {
       const id = uuid();
-      const response = onceMultiple(this, [`response::${id}`, 'disconnect'], 60000);
+      const response = onceMultiple(this, [`response::${id}`, 'disconnect', SOCKET_DETACHED], 60000);
       try {
         connectedSocket.send(JSON.stringify({ type: 'binaryeventdrain', moduleName: this.moduleName, id }));
       } catch (error) {
@@ -606,6 +608,9 @@ module.exports = class BrokerClient extends BrokerBase {
   removeSocketListeners() {
     this.binaryReceiver?.clear();
     if (!this.socket) return;
+
+    // Settle drain waits before detaching the close listener, including duplicates.
+    for (const client of [this, ...this.duplicates]) client.emit(SOCKET_DETACHED);
 
     this.socket.removeEventListener('open', this.onOpen);
     this.socket.removeEventListener('message', this.onSocketMessage);
