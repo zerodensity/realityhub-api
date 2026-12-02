@@ -609,7 +609,8 @@ module.exports = class BrokerClient extends BrokerBase {
     this.binaryReceiver?.clear();
     if (!this.socket) return;
 
-    // Settle drain waits before detaching the close listener, including duplicates.
+    // Invalidate queued writes before settling drain waits, including duplicates.
+    BinaryTransport.cancelSocketWrites(this.socket);
     for (const client of [this, ...this.duplicates]) client.emit(SOCKET_DETACHED);
 
     this.socket.removeEventListener('open', this.onOpen);

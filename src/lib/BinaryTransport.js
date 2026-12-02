@@ -10,6 +10,7 @@ const encoder = typeof TextEncoder === 'undefined'
 const decoder = typeof TextDecoder === 'undefined'
   ? { decode: value => Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('utf8') } : new TextDecoder();
 const socketWrites = new WeakMap();
+const detachedSockets = new WeakSet();
 
 function asBytes(value) {
   if (ArrayBuffer.isView(value)) {
@@ -68,12 +69,21 @@ function validateEvent(header, payload, maxEventBytes = MAX_EVENT_BYTES) {
   }
 }
 
+function cancelSocketWrites(socket) {
+  detachedSockets.add(socket);
+}
+
+function assertSocketWritable(socket) {
+  if (detachedSockets.has(socket)) throw new Error('The broker socket is detached.');
+  if (socket.readyState !== 1) throw new Error('The broker socket is closed.');
+}
+
 // All logical clients sharing a socket use the same write order. An RPC's
 // response wait belongs outside this queue, so callbacks can issue more RPCs.
 function enqueueSocketWrite(socket, write) {
   const previous = socketWrites.get(socket);
   const run = () => {
-    if (socket.readyState !== 1) throw new Error('The broker socket is closed.');
+    assertSocketWritable(socket);
     return write();
   };
   const result = previous ? previous.then(run) : Promise.resolve().then(run);
@@ -87,11 +97,11 @@ function enqueueSocketWrite(socket, write) {
 
 async function waitForSocketDrain(socket) {
   while (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
-    if (socket.readyState !== 1) throw new Error('The broker socket closed during a binary transfer.');
+    assertSocketWritable(socket);
     // eslint-disable-next-line no-await-in-loop
     await new Promise(resolve => { setTimeout(resolve, 10); });
   }
-  if (socket.readyState !== 1) throw new Error('The broker socket closed during a binary transfer.');
+  assertSocketWritable(socket);
 }
 
 function sendBinaryEvent(socket, header, value, drain) {
@@ -102,6 +112,8 @@ function sendBinaryEvent(socket, header, value, drain) {
     do {
       // eslint-disable-next-line no-await-in-loop
       await waitForSocketDrain(socket);
+      // Detachment may happen before this continuation resumes.
+      assertSocketWritable(socket);
       const chunk = bytes.subarray(offset, offset + CHUNK_BYTES);
       socket.send(encodeBinaryFrame({ ...header, offset, totalBytes: bytes.length }, chunk));
       offset += chunk.length;
@@ -238,5 +250,5 @@ class BinaryEventReceiver {
 
 module.exports = {
   CHUNK_BYTES, MAX_EVENT_BYTES, asBytes, isBinaryFrame, encodeBinaryFrame, parseBinaryFrame,
-  validateEvent, enqueueSocketWrite, waitForSocketDrain, sendBinaryEvent, BinaryEventReceiver,
+  validateEvent, enqueueSocketWrite, cancelSocketWrites, waitForSocketDrain, sendBinaryEvent, BinaryEventReceiver,
 };
