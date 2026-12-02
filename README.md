@@ -264,6 +264,15 @@ separate ownership for each logical client.
 Options include `metadata`, `excludedClients` (socket client IDs to exclude), and `clientIds`
 (socket client IDs to target). Targeting is enforced by the broker relay; it does not replace event subscriptions.
 
+Events are split into 4 MiB frames and reassembled before delivery. The default maximum event size
+and aggregate binary assembly budget are each 1 GiB per receiving socket. An incomplete assembly
+expires after 60 seconds without a new chunk. Invalid or out-of-order chunks cancel the transfer.
+
+Binary and JSON events preserve their order on a socket. RPC requests, responses, and heartbeat
+traffic can continue while an event is transferring. Publishers wait for the broker's
+`binaryeventdrain` acknowledgment after each chunk and pause when socket buffering exceeds 8 MiB.
+A relay must support that control message; an older broker cannot acknowledge these transfers.
+
 ### Questions and Feedback
 
 We have a growing community. You can join to [RealityHub User Group on Facebook](https://www.facebook.com/groups/realityengine).

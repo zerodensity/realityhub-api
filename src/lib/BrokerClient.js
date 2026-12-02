@@ -506,7 +506,20 @@ module.exports = class BrokerClient extends BrokerBase {
       type: 'event', id: uuid(), moduleName: this.moduleName,
       eventName: `${this.moduleName}.${eventName}`, time: Date.now(),
       excludedClients: options.excludedClients || [], clientIds: options.clientIds, metadata: options.metadata,
-    }, payload);
+    }, payload, async () => {
+      const id = uuid();
+      const response = onceMultiple(this, [`response::${id}`, 'disconnect'], 60000);
+      try {
+        connectedSocket.send(JSON.stringify({ type: 'binaryeventdrain', moduleName: this.moduleName, id }));
+      } catch (error) {
+        this.emit(`response::${id}`, { success: false });
+        throw error;
+      }
+      const acknowledgment = await response;
+      if (!acknowledgment?.success || connectedSocket.readyState !== ws.OPEN) {
+        throw new Error('The binary event relay was interrupted.');
+      }
+    });
   }
 
   /**

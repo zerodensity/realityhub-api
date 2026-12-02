@@ -2,6 +2,8 @@ const MAGIC = new Uint8Array([82, 72, 66, 73, 78, 49]); // RHBIN1
 const PREFIX_BYTES = MAGIC.length + 4;
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MAX_EVENT_BYTES = 1024 * 1024 * 1024;
+const TRANSFER_TIMEOUT_MS = 60000;
+const MAX_BUFFERED_BYTES = 2 * CHUNK_BYTES;
 const encoder = typeof TextEncoder === 'undefined'
   ? { encode: value => Buffer.from(value, 'utf8') } : new TextEncoder();
 const decoder = typeof TextDecoder === 'undefined'
@@ -65,8 +67,6 @@ function validateEvent(header, payload, maxEventBytes = MAX_EVENT_BYTES) {
   }
 }
 
-const TRANSFER_TIMEOUT_MS = 60000;
-
 // All logical clients sharing a socket use the same write order. An RPC's
 // response wait belongs outside this queue, so callbacks can issue more RPCs.
 function enqueueSocketWrite(socket, write) {
@@ -84,15 +84,29 @@ function enqueueSocketWrite(socket, write) {
   return result;
 }
 
-function sendBinaryEvent(socket, header, value) {
+async function waitForSocketDrain(socket) {
+  while (socket.bufferedAmount > MAX_BUFFERED_BYTES) {
+    if (socket.readyState !== 1) throw new Error('The broker socket closed during a binary transfer.');
+    // eslint-disable-next-line no-await-in-loop
+    await new Promise(resolve => { setTimeout(resolve, 10); });
+  }
+  if (socket.readyState !== 1) throw new Error('The broker socket closed during a binary transfer.');
+}
+
+function sendBinaryEvent(socket, header, value, drain) {
   const bytes = asBytes(value);
   validateEvent({ ...header, offset: 0, totalBytes: bytes.length }, bytes.subarray(0, CHUNK_BYTES));
   return enqueueSocketWrite(socket, async () => {
     let offset = 0;
     do {
+      // eslint-disable-next-line no-await-in-loop
+      await waitForSocketDrain(socket);
       const chunk = bytes.subarray(offset, offset + CHUNK_BYTES);
       socket.send(encodeBinaryFrame({ ...header, offset, totalBytes: bytes.length }, chunk));
       offset += chunk.length;
+      // Await relay backpressure without pausing the publisher's RPC/control reads.
+      // eslint-disable-next-line no-await-in-loop
+      if (drain) await drain();
     } while (offset < bytes.length);
   });
 }
@@ -211,6 +225,6 @@ class BinaryEventReceiver {
 }
 
 module.exports = {
-  CHUNK_BYTES, MAX_EVENT_BYTES, asBytes, isBinaryFrame, encodeBinaryFrame, parseBinaryFrame, validateEvent,
-  enqueueSocketWrite, sendBinaryEvent, BinaryEventReceiver,
+  CHUNK_BYTES, MAX_EVENT_BYTES, asBytes, isBinaryFrame, encodeBinaryFrame, parseBinaryFrame,
+  validateEvent, enqueueSocketWrite, waitForSocketDrain, sendBinaryEvent, BinaryEventReceiver,
 };
