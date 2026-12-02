@@ -176,6 +176,8 @@ class BinaryEventReceiver {
         transfer.lastProgressAt = now;
         this.onProgress(transfer.header, transfer.offset);
       }
+      // A progress observer may cancel the transfer or clear the receiver.
+      if (this.transfers.get(header.id) !== transfer) return;
       clearTimeout(transfer.timer);
       if (transfer.offset === header.totalBytes) {
         transfer.ready = true;
