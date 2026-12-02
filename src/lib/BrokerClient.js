@@ -20,6 +20,9 @@ const BrokerError = require('./BrokerError.js');
 const RawRequest = require('./RawRequest.js');
 const consoleLogger = require('./consoleLogger.js');
 const onceMultiple = require('./onceMultiple.js');
+const BinaryTransport = require('./BinaryTransport.js');
+
+const SOCKET_DETACHED = Symbol('socketDetached');
 
 let ws;
 
@@ -112,6 +115,34 @@ module.exports = class BrokerClient extends BrokerBase {
 
     this.webSocketURL = params.webSocketURL;
     this.connected = false;
+    if (!this.isDuplicate) {
+      this.binaryReceiver = new BinaryTransport.BinaryEventReceiver({
+        deliver: (message, payload) => this.handleParsedMessage(message, payload),
+        isSubscribed: eventName => this.hasEventSubscribers(eventName),
+        onProgress: (header, receivedBytes) => {
+          for (const client of [this, ...this.duplicates]) {
+            if (client.events.get(header.eventName)?.length && client.listenerCount('binaryeventprogress')) {
+              try {
+                client.emit('binaryeventprogress', {
+                  eventName: header.eventName, transferId: header.id, metadata: cloneMessageValue(header.metadata),
+                  receivedBytes, totalBytes: header.totalBytes,
+                });
+              } catch (error) {
+                this.logger.warn(error.message);
+              }
+            }
+          }
+        },
+        onError: (header, error) => {
+          this.logger.warn(error.message);
+          for (const client of [this, ...this.duplicates]) {
+            if (client.events.get(header.eventName)?.length) {
+              client.emit('binaryeventerror', { eventName: header.eventName, error });
+            }
+          }
+        },
+      });
+    }
 
     if (this.isDuplicate) {
       this.connected = this.isConnected();
@@ -176,6 +207,7 @@ module.exports = class BrokerClient extends BrokerBase {
       this.socket = new ws(webSocketURL);
     }
     
+    this.socket.binaryType = 'arraybuffer';
     this.addSocketListeners();
   }
 
@@ -268,7 +300,14 @@ module.exports = class BrokerClient extends BrokerBase {
    */
   async handleMessage(rawMessage) {
     try {
-      await this.handleParsedMessage(JSON.parse(rawMessage));
+      if (typeof rawMessage === 'string') {
+        const message = JSON.parse(rawMessage);
+        if (message.type === 'event') await this.binaryReceiver.enqueueEvent(message);
+        else await this.handleParsedMessage(message);
+      } else {
+        const { header, payload } = BinaryTransport.parseBinaryFrame(rawMessage);
+        this.binaryReceiver.receive(header, payload);
+      }
     } catch (ex) {
       console.trace(ex);
     }
@@ -280,7 +319,7 @@ module.exports = class BrokerClient extends BrokerBase {
    * @async
    * @private
    */
-  async handleParsedMessage(message) {
+  async handleParsedMessage(message, binaryPayload) {
     try {
       const socket = this.isDuplicate ? this.parent.getSocket() : this.socket;
 
@@ -305,7 +344,8 @@ module.exports = class BrokerClient extends BrokerBase {
           // Run previously registered event handlers
           for (const [subscribedEvent, entries] of this.events.entries()) {
             if (subscribedEvent === message.eventName && entries.length) {
-              const data = cloneMessageValue(message.data);
+              // Binary event payloads are read-only byte views shared by subscribers.
+              const data = binaryPayload === undefined ? cloneMessageValue(message.data) : [binaryPayload];
               for (const entry of entries) {
                 try {
                   entry.eventHandler(...data);
@@ -323,7 +363,7 @@ module.exports = class BrokerClient extends BrokerBase {
           // Send the event to other duplicates (if we are parent)
           if (!this.isDuplicate) {
             for (const duplicate of this.duplicates) {
-              duplicate.handleParsedMessage(message);
+              duplicate.handleParsedMessage(message, binaryPayload);
             }
           }
 
@@ -470,6 +510,49 @@ module.exports = class BrokerClient extends BrokerBase {
     }
   }
 
+  hasEventSubscribers(eventName) {
+    if (this.events.get(eventName)?.length) return true;
+    for (const client of this.duplicates) {
+      if (client.events.get(eventName)?.length) return true;
+    }
+    return false;
+  }
+
+  unsubscribeFromAPIEvent(eventName, eventHandler, sendMessage = true) {
+    const result = super.unsubscribeFromAPIEvent(eventName, eventHandler, sendMessage);
+    const receiver = this.isDuplicate ? this.parent.binaryReceiver : this.binaryReceiver;
+    receiver?.cancelUnsubscribed();
+    return result;
+  }
+
+  /** Emit one read-only byte payload; other events and RPCs keep their JSON encoding. */
+  async emitBinaryEvent(eventName, payload, options = {}) {
+    if (typeof eventName !== 'string' || !eventName) throw new TypeError('eventName is required.');
+    const socket = this.isDuplicate ? this.parent.getSocket() : this.socket;
+    if (socket?.readyState !== ws.OPEN) {
+      await onceMultiple(this, ['connect'], this.messageTimeout);
+    }
+    const connectedSocket = this.isDuplicate ? this.parent.getSocket() : this.socket;
+    return BinaryTransport.sendBinaryEvent(connectedSocket, {
+      type: 'event', id: uuid(), moduleName: this.moduleName,
+      eventName: `${this.moduleName}.${eventName}`, time: Date.now(),
+      excludedClients: options.excludedClients || [], clientIds: options.clientIds, metadata: options.metadata,
+    }, payload, async () => {
+      const id = uuid();
+      const response = onceMultiple(this, [`response::${id}`, 'disconnect', SOCKET_DETACHED], 60000);
+      try {
+        connectedSocket.send(JSON.stringify({ type: 'binaryeventdrain', moduleName: this.moduleName, id }));
+      } catch (error) {
+        this.emit(`response::${id}`, { success: false });
+        throw error;
+      }
+      const acknowledgment = await response;
+      if (!acknowledgment?.success || connectedSocket.readyState !== ws.OPEN) {
+        throw new Error('The binary event relay was interrupted.');
+      }
+    });
+  }
+
   /**
    * Sends a message.
    * @async
@@ -523,7 +606,12 @@ module.exports = class BrokerClient extends BrokerBase {
   }
 
   removeSocketListeners() {
+    this.binaryReceiver?.clear();
     if (!this.socket) return;
+
+    // Invalidate queued writes before settling drain waits, including duplicates.
+    BinaryTransport.cancelSocketWrites(this.socket);
+    for (const client of [this, ...this.duplicates]) client.emit(SOCKET_DETACHED);
 
     this.socket.removeEventListener('open', this.onOpen);
     this.socket.removeEventListener('message', this.onSocketMessage);
@@ -604,6 +692,7 @@ module.exports = class BrokerClient extends BrokerBase {
    * @private
    */
   onClose(e) {
+    this.binaryReceiver?.clear();
     if (this.connected) {
       this.connected = false;
       this.emit('disconnect', e);

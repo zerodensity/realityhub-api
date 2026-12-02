@@ -241,6 +241,56 @@ brokerClient.api.exampleCompany.exampleModule.on('randomnumber', (randomNumber) 
 });  
 ```
 
+### Binary events
+
+`emitBinaryEvent()` sends a single byte payload through a broker that supports binary event relaying.
+Pass an event name relative to the publishing client's module. Subscribers use the existing API event interface.
+
+```js
+await subscriber.subscribeToAPIEvent('exampleCompany.exampleModule.snapshot', bytes => {
+  console.log(bytes.byteLength);
+});
+
+// The publisher's moduleName is 'exampleCompany.exampleModule'.
+await publisher.emitBinaryEvent('snapshot', new Uint8Array([0, 128, 255]), {
+  metadata: { eventType: 'ClientConnected' },
+});
+```
+
+Payloads may be `ArrayBuffer` objects or byte views, including Node `Buffer` and `Uint8Array`.
+Handlers receive a `Uint8Array`. Binary bytes are shared by handlers and logical client duplicates;
+consumers must treat them as read-only and copy them before modifying them. JSON containers retain
+separate ownership for each logical client.
+
+Options include `metadata`, `excludedClients` (socket client IDs to exclude), and `clientIds`
+(socket client IDs to target). Targeting is enforced by the broker relay; it does not replace event subscriptions.
+
+Events are split into 4 MiB frames and reassembled before delivery. The default maximum event size
+and aggregate binary assembly budget are each 1 GiB per receiving socket. An incomplete assembly
+expires after 60 seconds without a new chunk. Invalid or out-of-order chunks cancel the transfer.
+
+Binary and JSON events preserve their order on a socket. RPC requests, responses, and heartbeat
+traffic can continue while an event is transferring. Publishers wait for the broker's
+`binaryeventdrain` acknowledgment after each chunk and pause when socket buffering exceeds 8 MiB.
+A relay must support that control message; an older broker cannot acknowledge these transfers.
+
+Clients can observe binary transfers with `binaryeventprogress` and `binaryeventerror`:
+
+```js
+subscriber.on('binaryeventprogress', ({ eventName, transferId, metadata, receivedBytes, totalBytes }) => {
+  console.log(eventName, receivedBytes, totalBytes);
+});
+subscriber.on('binaryeventerror', ({ eventName, error }) => {
+  console.error(eventName, error.message);
+});
+```
+
+Progress is emitted for the first chunk, at most once per 100 ms for intermediate chunks, and for
+the final chunk before the payload is delivered. Only logical clients subscribed to the event receive
+these notifications. Progress metadata is isolated between logical clients. Unsubscription and socket
+closure release pending assemblies. Receive/assembly failures produce `binaryeventerror`; send/relay
+failures reject the promise returned by `emitBinaryEvent()`.
+
 ### Questions and Feedback
 
 We have a growing community. You can join to [RealityHub User Group on Facebook](https://www.facebook.com/groups/realityengine).
