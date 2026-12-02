@@ -15,6 +15,7 @@
 // along with realityhub-api. If not, see <https://www.gnu.org/licenses/>.
 
 module.exports = {
+  BinaryTransport: require('./lib/BinaryTransport'),
   BrokerBase: require('./lib/BrokerBase'),
   BrokerClient: require('./lib/BrokerClient'),
   BrokerError: require('./lib/BrokerError'),
