@@ -72,6 +72,10 @@ module.exports = class BrokerClient extends BrokerBase {
    * BrokerClient constructor
    * @param {object} params Parameters
    * @param {string} params.webSocketURL WebSocket URL
+   * @param {boolean} [params.ssl] Use secure WebSockets.
+   * @param {import('tls').SecureContextOptions['ca']} [params.ca] Trusted PEM certificates for Node.js WSS.
+   *   Supplying a CA enables certificate and hostname verification. Omitting it preserves legacy
+   *   connections to unverified servers. Browsers manage their own trust.
    * @param {string} [params.moduleName] Module name
    * @param {number} [params.maxPacketSize] Maximum websocket packet size
    * @param {Logger} [params.logger] Logger instance
@@ -99,6 +103,7 @@ module.exports = class BrokerClient extends BrokerBase {
     this.isDuplicate = params.isDuplicate;
     this.parent = params.parent;
     this.ssl = params.ssl;
+    this.ca = params.ca;
     this.duplicates = new Set();
 
     // moduleName of the server (will be set when we receive a ping message)
@@ -199,10 +204,11 @@ module.exports = class BrokerClient extends BrokerBase {
     this.logger.info(`BrokerClient is connecting to ${webSocketURL}`);
 
     if (typeof process !== "undefined" && process.versions != null && process.versions.node != null) {
-      const NODE_TLS_REJECT_UNAUTHORIZED = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
-      process.env.NODE_TLS_REJECT_UNAUTHORIZED = 0;
-      this.socket = new ws(`${webSocketURL}?module=true`);
-      process.env.NODE_TLS_REJECT_UNAUTHORIZED = NODE_TLS_REJECT_UNAUTHORIZED;
+      // Scope legacy self-signed support to this socket.
+      const tlsOptions = this.ca === undefined
+        ? { rejectUnauthorized: false }
+        : { ca: this.ca, rejectUnauthorized: true };
+      this.socket = new ws(`${webSocketURL}?module=true`, scheme === 'wss' ? tlsOptions : undefined);
     } else {
       this.socket = new ws(webSocketURL);
     }
